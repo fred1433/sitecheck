@@ -1,0 +1,16 @@
+# Whitelist: only these domains (and their subdomains) are ever requested.
+user_agent = "sitecheck/0.2 (read-only public checkup; respects robots.txt)"
+interval = 1.0          # seconds between two requests to the same domain
+concurrency = 1         # requests in flight per domain: 1 or 2
+max_pages = 200         # sitemap pages fetched per site
+max_link_checks = 400   # internal link targets checked per site
+max_requests = 900      # hard stop per site
+timeout = 15
+
+[[site]]
+domain = "example.com"
+name = "Example Company"
+
+[[site]]
+domain = "example.org"
+name = "Example Society"
