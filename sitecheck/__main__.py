@@ -44,16 +44,18 @@ def _read_json(path: str) -> dict:
         raise SystemExit(f"error: not a JSON run file: {path}")
 
 
-def _recheck_urls(paths: list[str]) -> list[str]:
-    """Pages named by the findings of earlier runs, or by the findings a diff left "not verified"."""
-    urls = []
+def _recheck_urls(paths: list[str]) -> tuple[list[str], list[str]]:
+    """Pages named by the findings of earlier runs, or by the findings a diff left "not verified",
+    and the link targets of their broken-link findings."""
+    urls, targets = [], []
     for path in paths:
         j = _read_json(path)
         fs = [f for s in j.get("sites", []) for f in s.get("findings", [])] + list(j.get("unverified", []))
         if "sites" not in j and "unverified" not in j:
             raise SystemExit(f"error: {path} is neither a run file nor a diff file")
         urls += [u for f in fs for u in f.get("requires", {}).get("pages", []) if u]
-    return list(dict.fromkeys(urls))
+        targets += [u for f in fs for u in f.get("requires", {}).get("targets", []) if u]
+    return list(dict.fromkeys(urls)), list(dict.fromkeys(targets))
 
 
 def main(argv=None) -> int:
@@ -64,7 +66,7 @@ def main(argv=None) -> int:
     r.add_argument("--out", required=True)
     r.add_argument("--recheck", action="append", default=[], metavar="RUN_OR_DIFF.json",
                    help="also read again the pages named by the findings of this earlier run or diff, "
-                        "even if no sitemap lists them any more")
+                        "even if no sitemap lists them any more, and check their broken-link targets with a GET")
     d = sub.add_parser("diff", help="compare runs: new, still present, resolved (verified), not verified")
     d.add_argument("runs", nargs="+", metavar="RUN.json",
                    help="two runs, oldest first; more than two are compared in sequence")
@@ -78,7 +80,8 @@ def main(argv=None) -> int:
 
     if a.cmd == "run":
         cfg = load_config(a.config)
-        res = crawl.run_sites(cfg, recheck=_recheck_urls(a.recheck))
+        pages, targets = _recheck_urls(a.recheck)
+        res = crawl.run_sites(cfg, recheck=pages, recheck_targets=targets)
         Path(a.out).write_text(json.dumps(res, indent=1, ensure_ascii=False))
         for s in res["sites"]:
             top = next((f for f in s["findings"] if f["key"] == s["status"].get("top")), None)

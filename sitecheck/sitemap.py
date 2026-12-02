@@ -25,7 +25,7 @@ def read_all(site, robots_sitemaps: list[str], max_files: int = 60, max_depth: i
             url = site.origin + path
             r = site.get(url)
             out.setdefault("tried", []).append({"url": url, "status": r.status if r is not None else None})
-            if r is not None and r.ok and b"<loc" in r.body.lower():
+            if r is not None and r.status is not None and 200 <= r.status < 300 and b"<loc" in r.body.lower():
                 starts = [url]
                 site.cache[url] = r
                 break
@@ -50,17 +50,28 @@ def read_all(site, robots_sitemaps: list[str], max_files: int = 60, max_depth: i
             continue
         entry = {"url": url, "status": r.status, "urls": 0, "fetched_at": r.fetched_at}
         out["files"].append(entry)
-        if not r.ok:
+        if r.status is None or not 200 <= r.status < 300:
             if out["discovered_via"] == "robots.txt" and depth == 0 and r.status in (404, 410):
                 out["not_found_at"].append(url)
             else:   # a branch that cannot be read: what it listed is unknown, so the reading is partial
                 out["incomplete"].append(f"sitemap file {url} answered {r.status or r.error}")
             continue
+        if r.body[:2] == b"\x1f\x8b":
+            entry["kind"] = "not a sitemap"
+            out["incomplete"].append(f"{url} answered {r.status} with compressed bytes, not read (not a sitemap)")
+            continue
         text = r.text()
+        low = text.lower()
+        if "<urlset" not in low and "<sitemapindex" not in low:
+            entry["kind"] = "not a sitemap"
+            out["incomplete"].append(f"{url} answered {r.status} but is not a sitemap (no <urlset> or <sitemapindex>)")
+            continue
         if r.truncated:
             out["incomplete"].append(f"{url} is larger than the byte cap; read partially")
+        if r.error == "incomplete":
+            out["incomplete"].append(f"{url} ended before its announced length ({r.error_detail}); read partially")
         locs = [html.unescape(x) for x in LOC.findall(text)]
-        if "<sitemapindex" in text.lower():
+        if "<sitemapindex" in low:
             entry["kind"] = "index"
             if depth + 1 > max_depth:
                 out["incomplete"].append(f"index nesting deeper than {max_depth} at {url}")

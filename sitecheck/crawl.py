@@ -24,7 +24,8 @@ ASSET = re.compile(r"\.(jpe?g|png|gif|webp|svg|css|js|ico|woff2?|ttf|mp4|mp3|zip
 
 
 class SiteRun:
-    def __init__(self, cfg: dict, fetcher: Fetcher, opts: dict, resolver=dnscheck.resolve, recheck=()):
+    def __init__(self, cfg: dict, fetcher: Fetcher, opts: dict, resolver=dnscheck.resolve, recheck=(),
+                 recheck_targets=()):
         self.domain = cfg["domain"].lower().strip(".")
         self.name = cfg.get("name") or self.domain
         self.start = cfg.get("start") or f"https://{self.domain}/"
@@ -46,6 +47,8 @@ class SiteRun:
         self.not_read: dict[str, str] = {}   # URL -> why no request was sent
         # pages named by earlier findings, read again even if they left the sitemap (never followed further)
         self.recheck = [u for u in dict.fromkeys(recheck) if self.in_scope(u)]
+        # link targets of earlier broken-link findings: checked with a GET, since only a GET can call them fixed
+        self.recheck_targets = {u for u in recheck_targets if self.in_scope(u)}
 
     # ---- scope and transport -------------------------------------------------
     def in_scope(self, url: str) -> bool:
@@ -137,7 +140,7 @@ class SiteRun:
         sm = sitemap.read_all(self, self.robots.sitemaps, max_urls=self.opts["max_sitemap_urls"])
         res["sitemap"] = {k: v for k, v in sm.items() if k != "urls"}
         res["sitemap"]["url_count"] = len(sm["urls"])
-        if sm["files"] and any(f.get("status") == 200 for f in sm["files"]):
+        if any(f.get("status") == 200 and f.get("kind") in ("index", "urlset") for f in sm["files"]):
             self.completed.add("sitemap")
         self.incomplete += sm["incomplete"]
         # The full URL list, and whether it is known to be complete: "left the sitemap" is only ever
@@ -222,6 +225,10 @@ class SiteRun:
                "x_robots": r.headers.get("x-robots-tag", "")}
         if recheck:
             rec["recheck"] = True
+        if r.error:
+            rec["error_detail"] = r.error_detail
+        if r.error == "incomplete":
+            self.incomplete.append(f"{url} ended before its announced length ({r.error_detail}); not judged")
         ctype = r.headers.get("content-type", "")
         if r.ok and "html" in ctype.lower():
             text = r.text()
@@ -320,15 +327,21 @@ class SiteRun:
 
     def _link_status(self, url: str):
         """HEAD first; a refused HEAD (403/405/501/no answer) is retried with a small GET, and so is a HEAD
-        that says the target is broken (404/410/5xx): a link is called broken only on a GET."""
+        that says the target is broken (404/410/5xx): a link is called broken only on a GET. The target of an
+        earlier broken-link finding gets the small GET straight away: only a GET can call it fixed."""
         cur, hops = url, []
         for _ in range(6):
             if not self.in_scope(cur):
                 return {"status": None, "via": "left scope", "final": cur, "hops": hops}
-            r = self.get(cur, method="HEAD")
-            if r is None:
-                return None
-            if r.status in (403, 404, 405, 410, 501) or r.status is None or r.status >= 500:
+            if url in self.recheck_targets:
+                r = self.get(cur, method="GET", max_bytes=65_536)
+                if r is None:
+                    return None
+            else:
+                r = self.get(cur, method="HEAD")
+                if r is None:
+                    return None
+            if r.method == "HEAD" and (r.status in (403, 404, 405, 410, 501) or r.status is None or r.status >= 500):
                 r2 = self.get(cur, method="GET", max_bytes=65_536)
                 if r2 is None:
                     return None
@@ -342,8 +355,8 @@ class SiteRun:
         return {"status": None, "via": "redirect limit", "final": cur, "hops": hops}
 
     def _check_mail_domains(self, res: dict):
-        doms = sorted({m.split(":", 1)[1].split("?")[0].split("@")[-1].strip().lower()
-                       for rec in res["pages"].values() for m in rec.get("mailtos", []) if "@" in m})
+        doms = sorted({d for rec in res["pages"].values() for m in rec.get("mailtos", [])
+                       for d in pageparse.mail_domains(m)})
         out = {}
         for d in doms[:20]:
             if not re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", d):
@@ -363,8 +376,9 @@ def _title(r) -> str:
     return " ".join(m.group(1).decode("utf-8", "replace").split())[:120] if m else ""
 
 
-def run_sites(config: dict, resolver=dnscheck.resolve, sleep=time.sleep, recheck=()) -> dict:
-    """recheck: page URLs named by earlier findings, read again even when no sitemap lists them any more."""
+def run_sites(config: dict, resolver=dnscheck.resolve, sleep=time.sleep, recheck=(), recheck_targets=()) -> dict:
+    """recheck: page URLs named by earlier findings, read again even when no sitemap lists them any more.
+    recheck_targets: link targets of earlier broken-link findings, checked with a GET rather than a HEAD."""
     opts = {
         "max_pages": int(config.get("max_pages", 200)),
         "max_link_checks": int(config.get("max_link_checks", 400)),
@@ -380,7 +394,7 @@ def run_sites(config: dict, resolver=dnscheck.resolve, sleep=time.sleep, recheck
     sites = config["site"]
     started = now_iso()
     with ThreadPoolExecutor(max_workers=min(8, len(sites))) as ex:
-        results = list(ex.map(lambda c: SiteRun(c, fetcher, opts, resolver, recheck).run(), sites))
+        results = list(ex.map(lambda c: SiteRun(c, fetcher, opts, resolver, recheck, recheck_targets).run(), sites))
     return {"tool": "sitecheck", "version": "0.2", "started_at": started, "finished_at": now_iso(),
             "settings": {**opts, "interval": fetcher.interval, "concurrency": fetcher.concurrency,
                          "user_agent": fetcher.ua},

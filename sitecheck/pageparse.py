@@ -2,7 +2,26 @@
 from __future__ import annotations
 
 import json
+import re
+import urllib.parse
 from html.parser import HTMLParser
+
+
+def mail_recipients(mailto: str) -> list[str]:
+    """Every address of a mailto link: several recipients split on ',' and ';' (also %-encoded), plus the
+    to, cc and bcc fields of its query. 'mailto:a@x.com,b@y.com?cc=c@z.com' -> [a@x.com, b@y.com, c@z.com]."""
+    rest = mailto.split(":", 1)[1] if mailto.lower().startswith("mailto:") else mailto
+    head, _, query = rest.partition("?")
+    parts = [urllib.parse.unquote(head)]
+    for k, v in urllib.parse.parse_qsl(query, keep_blank_values=False):
+        if k.lower() in ("to", "cc", "bcc"):
+            parts.append(v)
+    return [a.strip() for p in parts for a in re.split(r"[,;]", p) if a.strip()]
+
+
+def mail_domains(mailto: str) -> list[str]:
+    """The lower-cased domain of every recipient of a mailto link."""
+    return [a.rsplit("@", 1)[1].strip().strip(">").lower() for a in mail_recipients(mailto) if "@" in a]
 
 
 class PageSignals(HTMLParser):

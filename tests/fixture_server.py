@@ -2,6 +2,7 @@
 (status, headers, body) or to a callable returning that tuple. Every request is logged."""
 from __future__ import annotations
 
+import ssl
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,8 +22,20 @@ def index(urls):
     return "<?xml version='1.0'?><sitemapindex>" + "".join(f"<sitemap><loc>{u}</loc></sitemap>" for u in urls) + "</sitemapindex>"
 
 
+class _Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        import sys
+        if not isinstance(sys.exc_info()[1], (ConnectionResetError, BrokenPipeError)):   # a TLS probe that hangs up
+            super().handle_error(request, client_address)
+
+
 class FixtureSite:
-    def __init__(self):
+    """A header "Content-Length" in a route is sent as given (a server that announces more than it sends).
+    tls=(certfile, keyfile) serves HTTPS."""
+
+    def __init__(self, tls=None):
         self.routes: dict = {}
         self.log: list[tuple[str, str, str]] = []   # (method, path, host)
         site = self
@@ -45,7 +58,8 @@ class FixtureSite:
                     headers = {"Content-Type": "text/html; charset=utf-8", **headers}
                     for k, v in headers.items():
                         self.send_header(k, v)
-                    self.send_header("Content-Length", str(len(data)))
+                    if "Content-Length" not in headers:
+                        self.send_header("Content-Length", str(len(data)))
                     self.end_headers()
                     if method == "GET":
                         self.wfile.write(data)
@@ -58,10 +72,14 @@ class FixtureSite:
             def do_HEAD(self):
                 self._serve("HEAD")
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.server = _Server(("127.0.0.1", 0), H)
         self.server.daemon_threads = True
+        if tls:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(*tls)
+            self.server.socket = ctx.wrap_socket(self.server.socket, server_side=True)
         self.port = self.server.server_address[1]
-        self.base = f"http://127.0.0.1:{self.port}"
+        self.base = f"{'https' if tls else 'http'}://127.0.0.1:{self.port}"
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
 

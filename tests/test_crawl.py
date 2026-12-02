@@ -323,8 +323,10 @@ class Diff(Base):
         self.site.routes["/about/"] = (200, {}, page("About", "About us.", '<a href="/gone/">x</a>'))
         r1, _ = run(self.site)
         self.site.routes["/gone/"] = (200, {}, page("Back", "Back again."))
-        r2, _ = run(self.site)
-        d = diff.compare(r1, r2)
+        r2, _ = run(self.site)            # the target was only checked with a HEAD: not enough to call it fixed
+        self.assertEqual(diff.compare(r1, r2)["counts"]["not verified"], 1)
+        res = crawl.run_sites(config(self.site), resolver=no_dns, recheck_targets=[self.site.base + "/gone/"])
+        d = diff.compare(r1, res)         # --recheck: the old target read with a GET
         self.assertEqual(d["counts"]["resolved (verified)"], 1)
 
 

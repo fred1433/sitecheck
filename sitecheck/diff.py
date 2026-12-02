@@ -3,21 +3,26 @@
 `run` only records what it read; only `diff` gives a finding a state. The rules it keeps:
 
 I1  No absence is proof. "resolved (verified)" needs a positive re-read of what produced the finding:
-    the page answered 2xx, was read to the end (not cut by the byte cap) and the condition is now false;
+    the page answered 200 (the rules judge only 200 pages), was read to the end (not cut by the byte cap,
+    not shorter than its Content-Length) and the condition is now false;
     or the page answered 404/410 and the rule accepts a proven removal (GONE_PROVES: order and
     confirmation pages only).
-I2  What was not read stays "not verified": a page missing from the later run, a 5xx, a redirect,
-    a timeout, a refusal, a robots.txt disallow, a body cut by the byte cap.
+I2  What was not read stays "not verified": a page missing from the later run, another 2xx, a 5xx, a redirect,
+    a timeout, a refusal, a robots.txt disallow, a body cut by the byte cap or ended before its Content-Length.
 I3  "Left the sitemap" counts only when both runs read the full URL list of the sitemap. For an order or
     confirmation page it is never enough: noindex must be read on the page, or a 404/410.
 I4  An email link or a broken link is resolved only when each source page was read in full without it
-    (or the email domain, or the link target, is shown to work).
+    (or the email domain, or the link target, is shown to work: a target only on a GET). Every recipient
+    of a mailto counts.
+Plain HTTP ("http_not_redirected") is fixed only by a redirect to an https:// address of the site.
 I5  A finding left "not verified" is carried into the next comparison (`carried`, or a series of runs),
     where it can be "still present" again or "resolved (verified)" on a positive re-read.
 """
 from __future__ import annotations
 
-from . import dnscheck
+import urllib.parse
+
+from . import dnscheck, pageparse
 
 SITEMAP_RULES = {"sitemap_non200", "transactional_indexable", "noindex_in_sitemap"}
 # Rules for which a page that now answers 404 or 410 proves the defect is gone. Only the order and
@@ -27,7 +32,7 @@ STATES = ("new", "still present", "resolved (verified)", "not verified")
 
 
 def _read(site: dict, url: str) -> tuple[str, str]:
-    """How the later run read a page: 'full' (2xx HTML read to the end), 'gone' (404/410) or 'unread'.
+    """How the later run read a page: 'full' (200 HTML read to the end), 'gone' (404/410) or 'unread'.
     The second value says why the page is not 'full'."""
     rec = (site.get("pages") or {}).get(url)
     if rec is None:
@@ -38,8 +43,15 @@ def _read(site: dict, url: str) -> tuple[str, str]:
         return "unread", f"{url}: no answer ({rec.get('error') or 'not fetched'})"
     if st in (404, 410):
         return "gone", f"{url} answered HTTP {st}"
-    if not 200 <= st < 300:
+    if 200 < st < 300:     # the rules judge only pages that answer 200: a 203 or 206 proves nothing either way
+        return "unread", f"{url} answered HTTP {st}; only a 200 page counts as a re-read"
+    if st != 200:
         return "unread", f"{url} answered HTTP {st}"
+    if rec.get("error"):
+        detail = rec.get("error_detail") or rec["error"]
+        if rec["error"] == "incomplete":
+            return "unread", f"{url} ended before its announced length ({detail})"
+        return "unread", f"{url}: {detail}"
     if rec.get("truncated"):
         return "unread", f"{url} was cut at the byte cap before the end of the page"
     if "title" not in rec:
@@ -98,20 +110,25 @@ def _mail_fixed(old: dict, new_site: dict) -> tuple[bool, str]:
         if kind != "full":
             return False, why
         rec = new_site["pages"][u]
-        if any(m.lower().split("?")[0].endswith("@" + dom) for m in rec.get("mailtos", [])):
+        if any(dom in pageparse.mail_domains(m) for m in rec.get("mailtos", [])):
             return False, f"link to @{dom} still on {u} and the domain was not shown to work"
     return True, ""
 
 
 def _link_fixed(old: dict, new_site: dict) -> tuple[bool, str]:
-    """The target answers 2xx, or every source page was re-read in full without the link."""
+    """The target answers 2xx to a GET (a HEAD can say 200 where the page says 404), or every source page
+    was re-read in full without the link."""
     links = new_site.get("links") or {}
     for t in old.get("requires", {}).get("targets", []):
         st = (links.get("status") or {}).get(t) or {}
         code = st.get("status")
-        if code is not None and 200 <= code < 300 and not st.get("limited"):
+        if code is not None and 200 <= code < 300 and not st.get("limited") and st.get("method", "GET") == "GET":
             continue
-        shown = f"{t} ({code if code is not None else 'no answer'})"
+        if code is not None and 200 <= code < 300 and st.get("method") == "HEAD":
+            shown = f"{t} (200 to a HEAD only; a GET is needed: run with --recheck)" if code == 200 else \
+                f"{t} ({code} to a HEAD only; a GET is needed: run with --recheck)"
+        else:
+            shown = f"{t} ({code if code is not None else 'no answer'})"
         if t in (links.get("sources") or {}):
             return False, f"link target not shown to work: {shown}"
         for u in old.get("requires", {}).get("pages", []):
@@ -139,9 +156,15 @@ def _verified(old: dict, old_site: dict | None, new_site: dict | None) -> tuple[
     if rule == "sitemap_not_found" and "sitemap" not in done:
         return False, "no sitemap file answered 200"
     if rule == "http_not_redirected":
-        code = ((new_site.get("https") or {}).get("http") or {}).get("status")
+        http = (new_site.get("https") or {}).get("http") or {}
+        code = http.get("status")
         if code not in (301, 302, 307, 308):
             return False, f"plain HTTP answered {code if code is not None else 'nothing'}, not a redirect"
+        dest = urllib.parse.urljoin(http.get("url") or "", http.get("location") or "")
+        host = (urllib.parse.urlsplit(dest).hostname or "").lower()
+        dom = (new_site.get("domain") or "").lower()
+        if not (dest.lower().startswith("https://") and (host == dom or host.endswith("." + dom))):
+            return False, f"plain HTTP answered {code} to {dest or 'no Location'}, not to an https:// address of the site"
     for u in req.get("pages", []):
         ok, why = _page_fixed(rule, u, old_site or {}, new_site)
         if not ok:

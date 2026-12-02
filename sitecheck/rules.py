@@ -125,13 +125,14 @@ def evaluate(site: dict, html: dict) -> list[dict]:
         v = dnscheck.verdict(res)
         if v not in ("not_registered", "no_mail_route"):
             continue
-        hit = sorted((u for u, r in pages.items() if any(m.lower().endswith("@" + dom) or ("@" + dom + "?") in m.lower()
-                                                      for m in r.get("mailtos", []))), key=lambda u: (len(u), u))
-        addrs = sorted({m.split(":", 1)[1].split("?")[0] for u in hit for m in pages[u]["mailtos"] if dom in m.lower()})
+        hit = sorted((u for u, r in pages.items() if any(dom in pageparse.mail_domains(m) for m in r.get("mailtos", []))),
+                     key=lambda u: (len(u), u))
+        addrs = sorted({a for u in hit for m in pages[u]["mailtos"] for a in pageparse.mail_recipients(m)
+                        if "@" in a and a.rsplit("@", 1)[1].strip().lower() == dom})
         ev = []
         if hit:
             raw = html.get(hit[0], "")
-            exc = pageparse.excerpt_around(raw, "mailto:" + addrs[0])
+            exc = pageparse.excerpt_around(raw, "mailto:" + addrs[0]) or pageparse.excerpt_around(raw, addrs[0])
             enc = (pages[hit[0]].get("cf_emails") or {}).get(addrs[0])
             if not exc and enc:
                 exc = (pageparse.excerpt_around(raw, enc) +

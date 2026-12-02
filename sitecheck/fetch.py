@@ -26,7 +26,7 @@ class Response:
     headers: dict = field(default_factory=dict)   # lower-cased names
     body: bytes = b""
     truncated: bool = False
-    error: str | None = None    # dns | timeout | tls | connection
+    error: str | None = None    # dns | timeout | tls | connection | incomplete (body shorter than announced)
     error_detail: str = ""
     fetched_at: str = ""
     elapsed: float = 0.0
@@ -34,7 +34,8 @@ class Response:
 
     @property
     def ok(self) -> bool:
-        return self.status is not None and 200 <= self.status < 300
+        """2xx and read without error: a body that ended before its Content-Length is not ok."""
+        return self.status is not None and 200 <= self.status < 300 and self.error is None
 
     @property
     def is_redirect(self) -> bool:
@@ -146,8 +147,11 @@ class Fetcher:
         try:
             with self._opener.open(req, timeout=self.timeout) as r:
                 body, trunc = self._read(r, cap, method)
-                return Response(url, method, r.status, {k.lower(): v for k, v in r.headers.items()},
-                                body, trunc, fetched_at=stamp, elapsed=time.monotonic() - t0)
+                headers = {k.lower(): v for k, v in r.headers.items()}
+                short = _short_by(headers, body, trunc, method)
+                return Response(url, method, r.status, headers, body, trunc,
+                                error="incomplete" if short else None, error_detail=short,
+                                fetched_at=stamp, elapsed=time.monotonic() - t0)
         except urllib.error.HTTPError as e:
             try:
                 body, trunc = self._read(e, min(cap, 200_000), method)
@@ -174,6 +178,17 @@ class Fetcher:
         if len(data) > cap:
             return data[:cap], True
         return data, False
+
+
+def _short_by(headers: dict, body: bytes, truncated: bool, method: str) -> str:
+    """http.client returns a body cut by a closed connection without raising when the length was announced:
+    compare with Content-Length. Returns '' when the body is whole (or its length was not announced)."""
+    declared = (headers.get("content-length") or "").strip()
+    if method == "HEAD" or truncated or not declared.isdigit():
+        return ""
+    if len(body) < int(declared):
+        return f"received {len(body)} of {int(declared)} bytes announced by Content-Length"
+    return ""
 
 
 def _classify(err) -> tuple[str, str]:
