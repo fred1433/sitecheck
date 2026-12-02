@@ -241,11 +241,12 @@ class Findings(Base):
         self.site.routes["/about/"] = (200, {}, page("About", "About us.", '<a href="mailto:info@exampel-typo.com">info@exampel-typo.com</a>'))
 
         def resolver(d):
-            return {"domain": d, "checked_at": "2026-01-01T00:00:00Z", "dns": "NXDOMAIN", "a": [], "mx": [], "rdap_status": 404}
+            return {"domain": d, "checked_at": "2026-01-01T00:00:00Z", "dns": "NXDOMAIN", "a": [], "mx": None,
+                    "rdap_status": 404, "rdap_url": "https://rdap.verisign.com/com/v1/domain/" + d}
         _, s = run(self.site, resolver=resolver)
         f = s["findings"][0]
         self.assertEqual(f["rule"], "mailto_dead_domain")
-        self.assertIn("not registered", f["title"])
+        self.assertIn("no registration on record", f["title"])
         self.assertIn("mailto:info@exampel-typo.com", f["evidence"][0]["text"])
         self.assertIn("NXDOMAIN", f["evidence"][1]["text"])
 

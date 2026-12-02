@@ -46,12 +46,15 @@ def read_all(site, robots_sitemaps: list[str], max_files: int = 60, max_depth: i
         r = site.cache.pop(url, None) or site.get(url)
         if r is None:
             out["files"].append({"url": url, "status": None, "urls": 0, "note": "not fetched"})
+            out["incomplete"].append(f"sitemap file not fetched: {url}")
             continue
         entry = {"url": url, "status": r.status, "urls": 0, "fetched_at": r.fetched_at}
         out["files"].append(entry)
         if not r.ok:
-            if out["discovered_via"] == "robots.txt" and depth == 0:
+            if out["discovered_via"] == "robots.txt" and depth == 0 and r.status in (404, 410):
                 out["not_found_at"].append(url)
+            else:   # a branch that cannot be read: what it listed is unknown, so the reading is partial
+                out["incomplete"].append(f"sitemap file {url} answered {r.status or r.error}")
             continue
         text = r.text()
         if r.truncated:

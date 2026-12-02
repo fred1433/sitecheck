@@ -2,6 +2,8 @@
 'resolved (verified)' requires the later run to have re-checked what produced the finding."""
 from __future__ import annotations
 
+from . import dnscheck
+
 
 SITEMAP_RULES = {"sitemap_non200", "transactional_indexable", "noindex_in_sitemap"}
 
@@ -15,6 +17,20 @@ def _evaluated(site: dict, url: str, rule: str) -> bool:
     return bool(rec) and rec.get("status") == 200
 
 
+def _mail_fixed(old: dict, new_site: dict) -> tuple[bool, str]:
+    """Positive proof for an email-domain finding: every page re-read without a link to that domain,
+    or a conclusive lookup that now finds the domain able to receive mail."""
+    dom = old["key"].split("|", 2)[2]
+    res = (new_site.get("mail_domains") or {}).get(dom)
+    if res is not None and dnscheck.verdict(res) == "ok":
+        return True, ""
+    for u in old.get("requires", {}).get("pages", []):
+        rec = new_site.get("pages", {}).get(u) or {}
+        if any(m.lower().split("?")[0].endswith("@" + dom) for m in rec.get("mailtos", [])):
+            return False, f"link to @{dom} still on {u} and the domain was not shown to work"
+    return True, ""
+
+
 def _verified(old: dict, new_site: dict | None) -> tuple[bool, str]:
     if new_site is None:
         return False, "site not in the later run"
@@ -26,12 +42,18 @@ def _verified(old: dict, new_site: dict | None) -> tuple[bool, str]:
     for u in req.get("pages", []):
         if not _evaluated(new_site, u, old.get("rule", "")):
             return False, f"page not re-checked: {u}"
+    if old.get("rule") == "mailto_dead_domain":
+        ok, why = _mail_fixed(old, new_site)
+        if not ok:
+            return False, why
     links = new_site.get("links", {})
     for t in req.get("targets", []):
-        still_linked = t in links.get("sources", {})
-        st = links.get("status", {}).get(t)
-        if still_linked and (st is None or st.get("status") is None or st.get("limited")):
-            return False, f"link target not re-checked: {t}"
+        if t not in links.get("sources", {}):
+            continue            # no re-read page links to it any more
+        st = links.get("status", {}).get(t) or {}
+        code = st.get("status")
+        if code is None or st.get("limited") or not (200 <= code < 300):
+            return False, f"link target not shown to work: {t} ({code if code is not None else 'no answer'})"
     return True, ""
 
 

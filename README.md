@@ -8,8 +8,8 @@ For each site it records, with the URL, the HTTP answer or HTML excerpt and the 
 - home page status and redirect chain, HTTPS certificate expiry, plain-HTTP redirect
 - robots.txt (RFC 9309: groups merged, longest match, `*` and `$`), XML sitemaps (index, nesting, caps)
 - every sitemap page: status, `noindex` (meta and `X-Robots-Tag`), canonical, title, description, structured data
-- internal links (HEAD, then a small GET when HEAD is refused)
-- email links whose domain does not exist (DNS over HTTPS and RDAP; no mail is sent)
+- internal links (HEAD first; a link is called broken only after a small GET confirms it)
+- email links whose domain cannot receive mail (DNS over HTTPS, then the TLD's own RDAP registry; no mail is sent)
 
 Each finding gets a fixed severity (1 = site unavailable, 7 = metadata), the journey it touches,
 a proposed fix, how to verify the fix, and what a later run must re-check before calling it resolved.
@@ -30,8 +30,9 @@ python3 -m sitecheck diff old-run.json run.json        # new / still present / r
 python3 -m sitecheck report run.json --out report.html # plain HTML, every value escaped
 ```
 
-`diff` calls a finding "resolved (verified)" only when the later run re-checked the page it was on;
-otherwise it says "not verified".
+`diff` calls a finding "resolved (verified)" only on a positive re-check: the page re-read, the link target
+answering 2xx (a refused or failed request proves nothing), the email domain lookup conclusive, the sitemap
+read in full. Anything less is "not verified".
 
 ## Tests
 
@@ -41,9 +42,10 @@ python3 -m unittest discover -s tests -t .
 
 The tests run synthetic sites on 127.0.0.1 and try to break the checker: unreachable site, timeout,
 403, 429 then success, redirect loop, redirect out of scope, robots.txt that forbids everything or answers 503,
-a 20,000-URL sitemap, a sitemap index that references itself, HEAD refused then GET fine, action links,
-`<script>` inside an evidence excerpt, two identical runs (zero "new"), a check that fails on the second run
-("not verified", never "resolved").
+a 20,000-URL sitemap, a sitemap index that references itself, HEAD refused then GET fine, HEAD 404 then GET 200,
+action links, `<script>` inside an evidence excerpt, two identical runs (zero "new"), and the false resolutions:
+a check that fails on the second run, an email lookup that fails while the link is still there, a link target
+that now answers 403, a sitemap branch that cannot be read ("not verified", never "resolved").
 
 ## Not included
 

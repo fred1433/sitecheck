@@ -11,7 +11,7 @@ from . import dnscheck, pageparse
 SEVERITY = {
     1: "Site or home page unavailable",
     2: "Certificate or crawler access broken",
-    3: "Contact path or listed page blocked",
+    3: "Contact path broken, or indexing signals in conflict",
     4: "Broken internal link or plain-HTTP page",
     5: "Internal pages open to search engines",
     6: "Sitemap lists redirects or errors",
@@ -23,22 +23,29 @@ TRANSACTIONAL = re.compile(
     r"cancell?ed|declined|wishlist|lost-password)(/|$)", re.I)
 
 
+# Whole words of the path only: "press" must not match "decompression", nor "part" "department".
+JOURNEYS = (
+    ("Sales enquiry", re.compile(r"^(contact|quote|quotes|request|inquiry|inquiries|enquiry|enquiries)$")),
+    ("After-sales service", re.compile(r"^(part|parts|service|services|support|warranty|manual|manuals|repair|repairs)$")),
+    ("Product access", re.compile(r"^(product|products|shop|store|catalog|catalogue)$")),
+)
+# Theme-builder taxonomies (Avada library and layout sections): not pages, nothing to "retire".
+THEME_TAXONOMY = re.compile(r"/(element_category|fusion_tb_category|fusion_element_category|avada_portfolio_category)/", re.I)
+
+
 def journey_for(url: str, default: str) -> str:
-    path = urllib.parse.urlsplit(url).path.lower()
-    if any(k in path for k in ("contact", "quote", "press", "request", "inquir", "enquir")):
-        return "Sales enquiry"
-    if any(k in path for k in ("part", "service", "support", "warranty", "manual", "repair")):
-        return "After-sales service"
-    if any(k in path for k in ("product", "shop", "store", "catalog")):
-        return "Product access"
+    words = [w for w in re.split(r"[^a-z0-9]+", urllib.parse.urlsplit(url).path.lower()) if w]
+    for name, rx in JOURNEYS:
+        if any(rx.match(w) for w in words):
+            return name
     return default
 
 
 def _f(site, rule, subject, severity, level, title, page, pages, evidence, journey, why, fix,
-       verify, admin_note=False, confirm=False, checks=(), targets=()):
+       verify, admin_note=False, confirm=False, checks=(), targets=(), label=None):
     return {
         "key": f"{rule}|{site['domain']}|{subject}", "rule": rule, "site": site["domain"],
-        "severity": severity, "severity_label": SEVERITY[severity], "level": level,
+        "severity": severity, "severity_label": label or SEVERITY[severity], "level": level,
         "title": title, "page": page, "pages": pages, "evidence": evidence, "journey": journey,
         "why_first": why, "fix": fix, "verify": verify,
         "admin_note": admin_note, "confirm_with_team": confirm,
@@ -60,7 +67,9 @@ def evaluate(site: dict, html: dict) -> list[dict]:
     out: list[dict] = []
     pages = site.get("pages", {})
     home = site.get("home", {})
-    yoast = "Yoast SEO" in {h for t in html.values() for h in pageparse.stack_hints(t)}
+    stack = set(site.get("stack") or []) | {h for t in html.values() for h in pageparse.stack_hints(t)}
+    yoast = "Yoast SEO" in stack
+    seo_box = "Yoast box under the editor" if yoast else "in each page's SEO settings"
 
     # 1. Home page
     chain = home.get("chain", [])
@@ -129,14 +138,18 @@ def evaluate(site: dict, html: dict) -> list[dict]:
                        f"\n(Cloudflare-encoded address, decodes to {addrs[0]})")
             ev.append(_ev("html", hit[0], pages[hit[0]]["at"], exc))
         ev.append(_ev("dns", None, res.get("checked_at"), "\n".join(dnscheck.evidence_lines(res))))
-        what = "is not registered by anyone" if v == "not_registered" else "has no mail server"
+        what = ("has no registration on record at its registry" if v == "not_registered" else
+                "does not exist in DNS" if res.get("dns") == "NXDOMAIN" else "has no mail server")
+        n = len(hit)
         out.append(_f(site, "mailto_dead_domain", dom, 3, "defect",
                       f"Email link {', '.join(addrs)} points to a domain that {what}",
                       hit[0] if hit else None, hit, ev, journey_for(hit[0] if hit else "", "Sales enquiry"),
-                      "A reader who clicks the address writes to a domain with no mailbox.",
-                      f"Correct the address on the {len(hit)} page{'s' if len(hit) != 1 else ''} listed "
-                      f"(WordPress editor, or a database search-and-replace after a backup).",
-                      f"Re-run the check: no page links to @{dom}.", checks=["mail_domains"]))
+                      "A reader who clicks the address writes to an address that cannot receive mail.",
+                      f"Confirm the intended address with your team, then correct both the displayed address and the "
+                      f"email link on the {n} page{'s' if n != 1 else ''} listed (WordPress editor, or a database "
+                      f"search-and-replace after a backup).",
+                      f"Re-run the check: each listed page shows and links the address your team confirmed.",
+                      checks=["mail_domains"], label="Contact path broken"))
 
     ok_html = {u: r for u, r in pages.items() if r.get("status") == 200 and "title" in r}
 
@@ -150,7 +163,8 @@ def evaluate(site: dict, html: dict) -> list[dict]:
                       u0, noidx, [_ev("html", u0, pages[u0]["at"], f"robots: {src}")],
                       journey_for(u0, "Crawling of an important page"),
                       "The sitemap asks for indexing and the page refuses it; one of the two is wrong.",
-                      "Decide per page: remove noindex (Yoast: Advanced tab) or drop the page from the sitemap.",
+                      "Decide per page: remove noindex" + (" (Yoast: Advanced tab)" if yoast else "")
+                      + " or drop the page from the sitemap.",
                       "Each listed page is either indexable or absent from the sitemap.",
                       admin_note=True, confirm=True, checks=["sitemap", "pages"]))
 
@@ -171,12 +185,14 @@ def evaluate(site: dict, html: dict) -> list[dict]:
             exc = pageparse.excerpt_around(raw, needle) if needle else ""
             if exc:
                 break
+        on_get = st.get("method", "GET") == "GET"
         out.append(_f(site, "broken_internal_link", target, 4, "defect",
                       f"Link to {_short(target)} returns HTTP {code}", s0, srcs,
                       [_ev("html", s0, pages[s0]["at"], exc),
                        _ev("header", target, st.get("at"), f"{st.get('method', 'GET')} {target}  ->  {code}")],
                       journey_for(target, journey_for(s0, "Navigation")),
-                      "A visitor who follows the link lands on an error page.",
+                      "A visitor who follows the link lands on an error page." if on_get else
+                      f"HEAD check returned HTTP {code}, to confirm with a GET.",
                       "Edit the link on the source page, or add a 301 from the broken URL to the right page.",
                       "The link target answers 200, or the source page no longer links to it.",
                       checks=["links"], targets=[target]))
@@ -186,15 +202,20 @@ def evaluate(site: dict, html: dict) -> list[dict]:
                    and TRANSACTIONAL.search(urllib.parse.urlsplit(u).path))
     if trans:
         u0 = trans[0]
-        fix = ("Hide that content type from search in Yoast (Settings > Content types > 'Show in search results' off), "
-               "which adds noindex and drops it from the sitemap." if yoast else
-               "Set these pages to noindex and remove them from the sitemap.")
+        these = "these pages are" if len(trans) > 1 else "this page is"
+        fix = (f"Confirm that {these} only used for order status or confirmation. If so, set "
+               + ("these specific pages" if len(trans) > 1 else "this specific page")
+               + " to noindex and exclude " + ("them" if len(trans) > 1 else "it") + " from the sitemap"
+               + (" (Yoast: the setting on each page's or term's edit screen)." if yoast else ".")
+               + " A site-wide switch for a whole content type is only safe once that type is known to hold nothing else.")
         titles = "; ".join(f"{pages[u].get('title')}" for u in trans[:3])
         out.append(_f(site, "transactional_indexable", "", 5, "defect",
                       (f"{len(trans)} internal order or confirmation pages are" if len(trans) > 1 else "1 internal order or confirmation page is") + " in the sitemap and open to indexing",
                       u0, trans, [_ev("html", u0, pages[u0]["at"],
                                       f"robots: {'; '.join(pages[u0].get('meta_robots') or ['(no robots meta)'])} | titles: {titles}")],
-                      "Search appearance", "Search engines are invited to list order-status pages next to product pages.",
+                      "Search appearance",
+                      "Confirm with your team whether " + ("these pages" if len(trans) > 1 else "this page")
+                      + " should appear in search.",
                       fix, "Each page carries noindex and the sitemap no longer lists it.",
                       admin_note=True, confirm=True, checks=["sitemap", "pages"]))
 
@@ -203,15 +224,24 @@ def evaluate(site: dict, html: dict) -> list[dict]:
                  and not (r.get("status") in (401, 403, 429, 503)))
     if bad:
         u0 = bad[0][0]
+        n = len(bad)
         lines = "\n".join(f"{u}  ->  {r['status']}" + (f"  Location: {r['location']}" if r.get("location") else "")
                           for u, r in bad[:8])
+        redirects = all(300 <= (r.get("status") or 0) < 400 for _, r in bad)
+        theme = [u for u, _ in bad if THEME_TAXONOMY.search(urllib.parse.urlsplit(u).path)]
+        what = ("redirect" if n > 1 else "redirects") if redirects else ("redirect or fail" if n > 1 else "redirects or fails")
+        if theme and len(theme) == n:
+            fix = ("These addresses are theme-builder taxonomies (" + ", ".join(sorted({THEME_TAXONOMY.search(
+                   urllib.parse.urlsplit(u).path).group(1) for u in theme})) + "), not pages: exclude these "
+                   "taxonomies from the XML sitemap in the SEO plugin's sitemap settings.")
+        else:
+            fix = ("Point each sitemap entry at its final address: update the old pages or retire them, "
+                   "so the sitemap lists only URLs that answer 200 (a published page behind a redirect keeps its entry).")
         out.append(_f(site, "sitemap_non200", "", 6, "defect",
-                      f"Sitemap lists {len(bad)} URL{'s that redirect or fail' if len(bad) > 1 else ' that redirects or fails'}",
+                      f"Sitemap lists {n} URL{'s' if n > 1 else ''} that {what}",
                       u0, [u for u, _ in bad], [_ev("header", u0, bad[0][1].get("at"), lines)],
                       "Crawling", "Crawlers spend visits on addresses that are not the final page.",
-                      "Update or retire the old pages so the sitemap lists only final URLs "
-                      "(a published page behind a redirect keeps its sitemap entry).",
-                      "Every sitemap URL answers 200.", admin_note=True, checks=["sitemap", "pages"]))
+                      fix, "Every sitemap URL answers 200.", admin_note=True, checks=["sitemap", "pages"]))
     sm = site.get("sitemap", {})
     answers = [f.get("status") for f in sm.get("files", [])] + [t.get("status") for t in sm.get("tried", [])]
     really_absent = answers and all(a in (200, 404, 410) for a in answers)
@@ -221,7 +251,8 @@ def evaluate(site: dict, html: dict) -> list[dict]:
         out.append(_f(site, "sitemap_not_found", "", 6, "improvement", f"No XML sitemap found at {where}",
                       site["start"], [], [_ev("text", None, site.get("started_at"), f"Not found at: {where}")],
                       "Crawling", "Crawlers rely on links alone to find pages.",
-                      "Enable the XML sitemap (Yoast: Settings > Site features) and list it in robots.txt.",
+                      "Enable the XML sitemap" + (" (Yoast: Settings > Site features)" if yoast else "")
+                      + " and list it in robots.txt.",
                       "A sitemap URL answers 200 and is listed in robots.txt.", checks=["robots"]))
 
     # 9. Metadata (improvements, no ranking effect claimed)
@@ -231,7 +262,7 @@ def evaluate(site: dict, html: dict) -> list[dict]:
         out.append(_f(site, "title_missing", "", 7, "improvement", f"{len(no_title)} indexable page(s) without a title",
                       no_title[0], no_title, [_ev("html", no_title[0], idx[no_title[0]]["at"], "<title> absent or empty")],
                       "Search appearance", "Search results show whatever text the engine picks.",
-                      "Set an SEO title for each page (Yoast box under the editor).", "Each page has a non-empty <title>.",
+                      f"Set an SEO title for each page ({seo_box}).", "Each page has a non-empty <title>.",
                       checks=["pages"]))
     by_title: dict[str, list[str]] = {}
     for u, r in idx.items():
@@ -240,19 +271,25 @@ def evaluate(site: dict, html: dict) -> list[dict]:
     for t, us in sorted(by_title.items(), key=lambda kv: -len(kv[1])):
         if len(us) < 2:
             continue
-        us = sorted(us)
+        us = sorted(us, key=lambda u: (len(u), u))
+        alias = ", ".join(_short(u) for u in us[1:])
         out.append(_f(site, "title_duplicate", t, 7, "improvement", f"{len(us)} pages share the title “{t}”",
                       us[0], us, [_ev("html", us[0], idx[us[0]]["at"], f"<title>{t}</title> on {len(us)} pages")],
-                      "Search appearance", "Results for these pages look identical.",
-                      "Give each page its own SEO title (Yoast box under the editor).", "Titles are unique.",
-                      checks=["pages"]))
+                      "Search appearance", "Two addresses may serve one page: nothing to change until that is confirmed."
+                      if len(us) == 2 else "These addresses may serve one page: nothing to change until that is confirmed.",
+                      f"Confirm whether {alias} {'is an intentional alias' if len(us) == 2 else 'are intentional aliases'} "
+                      f"of {_short(us[0])} before changing anything. If {'it is' if len(us) == 2 else 'they are'} "
+                      f"separate, give each page its own SEO title ({seo_box}).",
+                      "Titles are unique, or the alias points to the main page.", confirm=True, checks=["pages"]))
     no_desc = sorted(u for u, r in idx.items() if not any(d for d in r.get("descriptions", [])))
     if no_desc:
         out.append(_f(site, "description_missing", "", 7, "improvement",
                       f"{len(no_desc)} indexable page{'s' if len(no_desc) > 1 else ''} without a meta description",
                       no_desc[0], no_desc, [_ev("html", no_desc[0], idx[no_desc[0]]["at"], "<meta name=\"description\"> absent or empty")],
-                      "Search appearance", "Search results show an excerpt chosen by the engine.",
-                      "Write a meta description (Yoast box under the editor).", "Each listed page has a description.",
+                      "Search appearance", "Optional, no priority: search engines write their own snippet when "
+                      "the description is missing.",
+                      f"If these pages should stand out in search, write a meta description ({seo_box}).",
+                      "Each listed page has a description.",
                       checks=["pages"]))
     out.sort(key=lambda f: (f["severity"], 0 if f["level"] == "defect" else 1, -len(f["pages"])))
     return out

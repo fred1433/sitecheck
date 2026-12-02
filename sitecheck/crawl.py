@@ -19,6 +19,7 @@ ACTION = re.compile(
     r"(/wp-admin|/wp-login\.php|/xmlrpc\.php|/wp-json|logout|log-out|sign-?out|add-to-cart|"
     r"remove_item|[?&]action=|[?&]replytocom=|/cart/?$|/cart/?\?|/checkout(/|$|\?)|/my-account|"
     r"/feed/?$|/comments/feed|[?&]s=|/\?p=\d+&preview|/cdn-cgi/)", re.I)
+LIMITING_ERRORS = ("timeout", "connection", "dns", "tls")
 ASSET = re.compile(r"\.(jpe?g|png|gif|webp|svg|css|js|ico|woff2?|ttf|mp4|mp3|zip)(\?|$)", re.I)
 
 
@@ -268,7 +269,9 @@ class SiteRun:
         for t in sources:
             rec = pages.get(t)
             if rec is not None and rec.get("status") is not None and not (300 <= rec["status"] < 400):
-                status[t] = {"status": rec["status"], "via": "page fetch", "at": rec.get("at")}
+                # a page refused during the crawl stays "limited": nothing is proven about it
+                status[t] = {"status": rec["status"], "via": "page fetch", "method": "GET", "at": rec.get("at"),
+                             "limited": rec["status"] in (401, 403, 429, 503) or rec.get("error") in LIMITING_ERRORS}
             else:
                 todo.append(t)
         cap = self.opts["max_link_checks"]
@@ -287,7 +290,8 @@ class SiteRun:
         self.completed.add("links")
 
     def _link_status(self, url: str):
-        """HEAD first; a refused HEAD (403/405/501/no answer) is retried with a small GET."""
+        """HEAD first; a refused HEAD (403/405/501/no answer) is retried with a small GET, and so is a HEAD
+        that says the target is broken (404/410/5xx): a link is called broken only on a GET."""
         cur, hops = url, []
         for _ in range(6):
             if not self.in_scope(cur):
@@ -295,7 +299,7 @@ class SiteRun:
             r = self.get(cur, method="HEAD")
             if r is None:
                 return None
-            if r.status in (403, 405, 501) or r.status is None:
+            if r.status in (403, 404, 405, 410, 501) or r.status is None or r.status >= 500:
                 r2 = self.get(cur, method="GET", max_bytes=65_536)
                 if r2 is None:
                     return None
@@ -317,7 +321,12 @@ class SiteRun:
                 continue
             out[d] = self.resolver(d)
         res["mail_domains"] = out
-        self.completed.add("mail_domains")
+        # done only when every lookup gave a DNS answer; a failed lookup proves nothing either way
+        if all(dnscheck.conclusive(r) for r in out.values()):
+            self.completed.add("mail_domains")
+        else:
+            self.incomplete.append("email domain lookup failed for "
+                                   + ", ".join(d for d, r in out.items() if not dnscheck.conclusive(r)))
 
 
 def _title(r) -> str:
