@@ -44,15 +44,32 @@ def _read_json(path: str) -> dict:
         raise SystemExit(f"error: not a JSON run file: {path}")
 
 
+def _recheck_urls(paths: list[str]) -> list[str]:
+    """Pages named by the findings of earlier runs, or by the findings a diff left "not verified"."""
+    urls = []
+    for path in paths:
+        j = _read_json(path)
+        fs = [f for s in j.get("sites", []) for f in s.get("findings", [])] + list(j.get("unverified", []))
+        if "sites" not in j and "unverified" not in j:
+            raise SystemExit(f"error: {path} is neither a run file nor a diff file")
+        urls += [u for f in fs for u in f.get("requires", {}).get("pages", []) if u]
+    return list(dict.fromkeys(urls))
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="python -m sitecheck", description="Polite read-only checkup of whitelisted sites.")
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="check every site in the config, write a JSON run")
     r.add_argument("config")
     r.add_argument("--out", required=True)
-    d = sub.add_parser("diff", help="compare two runs: new, still present, resolved (verified), not verified")
-    d.add_argument("old")
-    d.add_argument("new")
+    r.add_argument("--recheck", action="append", default=[], metavar="RUN_OR_DIFF.json",
+                   help="also read again the pages named by the findings of this earlier run or diff, "
+                        "even if no sitemap lists them any more")
+    d = sub.add_parser("diff", help="compare runs: new, still present, resolved (verified), not verified")
+    d.add_argument("runs", nargs="+", metavar="RUN.json",
+                   help="two runs, oldest first; more than two are compared in sequence")
+    d.add_argument("--carry", metavar="DIFF.json",
+                   help="an earlier diff written with --out: its 'not verified' findings are compared again")
     d.add_argument("--out")
     p = sub.add_parser("report", help="write a plain HTML report from a run")
     p.add_argument("run")
@@ -61,14 +78,22 @@ def main(argv=None) -> int:
 
     if a.cmd == "run":
         cfg = load_config(a.config)
-        res = crawl.run_sites(cfg)
+        res = crawl.run_sites(cfg, recheck=_recheck_urls(a.recheck))
         Path(a.out).write_text(json.dumps(res, indent=1, ensure_ascii=False))
         for s in res["sites"]:
             top = next((f for f in s["findings"] if f["key"] == s["status"].get("top")), None)
             print(f"{s['domain']:<36} {s['status']['label']:<38} {top['title'] if top else s['status'].get('reason', '')}")
         print(f"written {a.out}")
     elif a.cmd == "diff":
-        res = diff.compare(_read_json(a.old), _read_json(a.new))
+        if len(a.runs) < 2:
+            d.error("needs at least two run files, oldest first")
+        carried = []
+        if a.carry:
+            prev = _read_json(a.carry)
+            if "unverified" not in prev:
+                raise SystemExit(f"error: {a.carry} is not a diff file written by this version (no 'unverified' list)")
+            carried = prev["unverified"]
+        res = diff.compare_series([_read_json(x) for x in a.runs], carried)
         for row in res["rows"]:
             print(f"{row['state']:<20} {row['site']:<32} {row['title']}" + (f"  ({row['reason']})" if row.get("reason") else ""))
         print(" ".join(f"{k}: {v}" for k, v in res["counts"].items()))

@@ -26,13 +26,27 @@ a proposed fix, how to verify the fix, and what a later run must re-check before
 
 ```sh
 python3 -m sitecheck run examples/sites.example.toml --out run.json
-python3 -m sitecheck diff old-run.json run.json        # new / still present / resolved (verified) / not verified
-python3 -m sitecheck report run.json --out report.html # plain HTML, every value escaped
+python3 -m sitecheck run examples/sites.example.toml --out next.json --recheck run.json  # also re-read the pages of run.json's findings
+python3 -m sitecheck diff run.json next.json --out diff.json   # new / still present / resolved (verified) / not verified
+python3 -m sitecheck diff run.json next.json later.json        # a series: "not verified" findings are carried along
+python3 -m sitecheck diff next.json later.json --carry diff.json
+python3 -m sitecheck report run.json --out report.html         # plain HTML, every value escaped
 ```
 
-`diff` calls a finding "resolved (verified)" only on a positive re-check: the page re-read, the link target
-answering 2xx (a refused or failed request proves nothing), the email domain lookup conclusive, the sitemap
-read in full. Anything less is "not verified".
+`run` only records what it read; `diff` alone gives a finding its state, under five rules (tested one by one
+in `tests/test_invariants.py`):
+
+1. No absence is proof. "Resolved (verified)" needs a positive re-read: the page answered 2xx, was read to the
+   end and the problem is gone; a 404/410 counts only for order and confirmation pages.
+2. What was not read stays "not verified": page missing from the run, 5xx, redirect, timeout, refusal,
+   robots.txt disallow, page cut by the byte cap.
+3. Each run stores the full sitemap URL list and whether it is complete. "Left the sitemap" counts only when
+   both lists are complete, and never alone for an order or confirmation page: noindex must be read on the page
+   (`--recheck` reads it even outside the sitemap) or the page must answer 404/410.
+4. An email link or a broken link is resolved only when each source page was read in full without it, or the
+   email domain or the link target is shown to work.
+5. A "not verified" finding is compared again at the next run: it becomes "still present", never "new", or
+   "resolved (verified)" on a positive re-read.
 
 ## Tests
 
@@ -45,7 +59,9 @@ The tests run synthetic sites on 127.0.0.1 and try to break the checker: unreach
 a 20,000-URL sitemap, a sitemap index that references itself, HEAD refused then GET fine, HEAD 404 then GET 200,
 action links, `<script>` inside an evidence excerpt, two identical runs (zero "new"), and the false resolutions:
 a check that fails on the second run, an email lookup that fails while the link is still there, a link target
-that now answers 403, a sitemap branch that cannot be read ("not verified", never "resolved").
+that now answers 403, a sitemap branch that cannot be read, an order page only dropped from the sitemap,
+a page now disallowed by robots.txt, a noindex page answering 500, a page cut by the byte cap before the link
+("not verified", never "resolved").
 
 ## Not included
 

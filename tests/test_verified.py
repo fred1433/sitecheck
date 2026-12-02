@@ -99,7 +99,7 @@ class BrokenLinksConfirmed(Base):
 
 class Wording(Base):
     def test_press_inside_decompression_is_not_a_sales_enquiry(self):
-        for p in ("/spinal-decompression-research/", "/lumbar-decompression/", "/compressor-parts-list/"):
+        for p in ("/x-decompression-y/", "/decompression-z/", "/compressor-x-list/"):
             self.assertNotEqual(rules.journey_for("https://x.test" + p, "Navigation"), "Sales enquiry", p)
         self.assertEqual(rules.journey_for("https://x.test/request-a-quote/", "Navigation"), "Sales enquiry")
         self.assertEqual(rules.journey_for("https://x.test/contact-us/", "Navigation"), "Sales enquiry")

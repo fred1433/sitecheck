@@ -24,7 +24,7 @@ ASSET = re.compile(r"\.(jpe?g|png|gif|webp|svg|css|js|ico|woff2?|ttf|mp4|mp3|zip
 
 
 class SiteRun:
-    def __init__(self, cfg: dict, fetcher: Fetcher, opts: dict, resolver=dnscheck.resolve):
+    def __init__(self, cfg: dict, fetcher: Fetcher, opts: dict, resolver=dnscheck.resolve, recheck=()):
         self.domain = cfg["domain"].lower().strip(".")
         self.name = cfg.get("name") or self.domain
         self.start = cfg.get("start") or f"https://{self.domain}/"
@@ -43,6 +43,9 @@ class SiteRun:
         self.skipped = {"robots": [], "action": [], "scope": []}
         self.streak = 0           # consecutive answers that refuse the checker
         self.stopped: str | None = None
+        self.not_read: dict[str, str] = {}   # URL -> why no request was sent
+        # pages named by earlier findings, read again even if they left the sitemap (never followed further)
+        self.recheck = [u for u in dict.fromkeys(recheck) if self.in_scope(u)]
 
     # ---- scope and transport -------------------------------------------------
     def in_scope(self, url: str) -> bool:
@@ -55,18 +58,22 @@ class SiteRun:
     def get(self, url: str, method: str = "GET", max_bytes: int | None = None):
         if not self.in_scope(url):
             self.skipped["scope"].append(url)
+            self.not_read.setdefault(url, "outside the configured domain")
             return None
         if self.requests >= self.opts["max_requests"]:
             msg = f"request cap of {self.opts['max_requests']} reached"
             if msg not in self.incomplete:
                 self.incomplete.append(msg)
+            self.not_read.setdefault(url, msg)
             return None
         if self.stopped:
+            self.not_read.setdefault(url, "crawl stopped after refused requests")
             return None
         p = urllib.parse.urlsplit(url)
         path = (p.path or "/") + (("?" + p.query) if p.query else "")
         if self.robots is not None and path != "/robots.txt" and not self.robots.allowed(path):
             self.skipped["robots"].append(url)
+            self.not_read.setdefault(url, "robots.txt disallows it")
             return None
         self.requests += 1
         r = self.fetcher.fetch(url, gate_key=self.domain, method=method, max_bytes=max_bytes)
@@ -133,12 +140,19 @@ class SiteRun:
         if sm["files"] and any(f.get("status") == 200 for f in sm["files"]):
             self.completed.add("sitemap")
         self.incomplete += sm["incomplete"]
+        # The full URL list, and whether it is known to be complete: "left the sitemap" is only ever
+        # concluded from two complete lists (every file read, no cap hit, no file out of reach).
+        res["sitemap"]["urls"] = list(sm["urls"])
+        res["sitemap"]["complete"] = ("sitemap" in self.completed and not sm["incomplete"]
+                                      and not any(i.startswith("out of scope") for i in sm["ignored"]))
 
         self._crawl_pages(res, sm["urls"])
         self._check_links(res)
         self._check_mail_domains(res)
 
         res["stopped"] = self.stopped
+        wanted = set(sm["urls"]) | set(self.recheck)
+        res["not_read"] = {u: why for u, why in self.not_read.items() if u in wanted and u not in res["pages"]}
         res["stack"] = sorted({h for t in self.html.values() for h in pageparse.stack_hints(t)})
         res["incomplete"] = self.incomplete
         res["skipped"] = {k: len(v) for k, v in self.skipped.items()}
@@ -202,10 +216,12 @@ class SiteRun:
                 self.completed.add("http_redirect")
         return out
 
-    def _page_record(self, pages: dict, url: str, r, in_sitemap: bool):
+    def _page_record(self, pages: dict, url: str, r, in_sitemap: bool, recheck: bool = False):
         rec = {"status": r.status, "at": r.fetched_at, "in_sitemap": in_sitemap,
-               "location": r.headers.get("location"), "error": r.error,
+               "location": r.headers.get("location"), "error": r.error, "truncated": r.truncated,
                "x_robots": r.headers.get("x-robots-tag", "")}
+        if recheck:
+            rec["recheck"] = True
         ctype = r.headers.get("content-type", "")
         if r.ok and "html" in ctype.lower():
             text = r.text()
@@ -232,16 +248,24 @@ class SiteRun:
         for u in sm_urls:
             if not self.in_scope(u):
                 self.skipped["scope"].append(u)
+                self.not_read[u] = "outside the configured domain"
             elif ACTION.search(u):
                 self.skipped["action"].append(u)
+                self.not_read[u] = "cart, account or action address, never requested"
             elif u not in pages:
                 todo.append(u)
         cap = self.opts["max_pages"]
         if len(todo) > cap:
             self.incomplete.append(f"checked {cap} of {len(todo)} sitemap pages (page cap)")
+            for u in todo[cap:]:
+                self.not_read[u] = "beyond the page cap"
             todo = todo[:cap]
         for u in pages:
             pages[u]["in_sitemap"] = u in sm_urls
+        again = [u for u in self.recheck if u not in pages and u not in sm_urls and u not in todo]
+        for u in [u for u in again if ACTION.search(u)]:
+            self.not_read[u] = "cart, account or action address, never requested"
+        again = [u for u in again if not ACTION.search(u)]
 
         def one(u):
             return u, self.get(u)
@@ -250,6 +274,9 @@ class SiteRun:
             for u, r in ex.map(one, todo):
                 if r is not None:
                     self._page_record(pages, u, r, in_sitemap=True)
+            for u, r in ex.map(one, again):
+                if r is not None:
+                    self._page_record(pages, u, r, in_sitemap=False, recheck=True)
         if todo:
             self.completed.add("pages")
 
@@ -257,6 +284,8 @@ class SiteRun:
         pages = res["pages"]
         sources: dict[str, list[str]] = {}
         for src, rec in pages.items():
+            if rec.get("recheck"):      # read again for an old finding only: not a source of new link checks
+                continue
             for t in rec.get("internal_links", []):
                 if ACTION.search(t):
                     self.skipped["action"].append(t)
@@ -334,7 +363,8 @@ def _title(r) -> str:
     return " ".join(m.group(1).decode("utf-8", "replace").split())[:120] if m else ""
 
 
-def run_sites(config: dict, resolver=dnscheck.resolve, sleep=time.sleep) -> dict:
+def run_sites(config: dict, resolver=dnscheck.resolve, sleep=time.sleep, recheck=()) -> dict:
+    """recheck: page URLs named by earlier findings, read again even when no sitemap lists them any more."""
     opts = {
         "max_pages": int(config.get("max_pages", 200)),
         "max_link_checks": int(config.get("max_link_checks", 400)),
@@ -350,7 +380,7 @@ def run_sites(config: dict, resolver=dnscheck.resolve, sleep=time.sleep) -> dict
     sites = config["site"]
     started = now_iso()
     with ThreadPoolExecutor(max_workers=min(8, len(sites))) as ex:
-        results = list(ex.map(lambda c: SiteRun(c, fetcher, opts, resolver).run(), sites))
+        results = list(ex.map(lambda c: SiteRun(c, fetcher, opts, resolver, recheck).run(), sites))
     return {"tool": "sitecheck", "version": "0.2", "started_at": started, "finished_at": now_iso(),
             "settings": {**opts, "interval": fetcher.interval, "concurrency": fetcher.concurrency,
                          "user_agent": fetcher.ua},

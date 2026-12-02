@@ -151,7 +151,8 @@ def evaluate(site: dict, html: dict) -> list[dict]:
                       f"Re-run the check: each listed page shows and links the address your team confirmed.",
                       checks=["mail_domains"], label="Contact path broken"))
 
-    ok_html = {u: r for u, r in pages.items() if r.get("status") == 200 and "title" in r}
+    # pages read again only for an old finding (no longer in the sitemap) are judged by diff, not here
+    ok_html = {u: r for u, r in pages.items() if r.get("status") == 200 and "title" in r and not r.get("recheck")}
 
     # 5. Pages listed in the sitemap but marked noindex
     noidx = sorted(u for u, r in ok_html.items() if r.get("in_sitemap") and r.get("noindex"))
