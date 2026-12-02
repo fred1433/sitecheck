@@ -70,6 +70,20 @@ class HealthyAndLimited(Base):
         self.assertEqual(s["status"]["label"], "Could not verify")
         self.assertNotIn("home_error", rules_of(s))
 
+    def test_503_home_is_measurement_limited(self):
+        self.site.healthy()
+        self.site.routes["/"] = (503, {"Retry-After": "3600"}, "<title>Your access to this site has been limited</title>")
+        _, s = run(self.site)
+        self.assertEqual(s["status"]["label"], "Could not verify")
+        self.assertNotIn("home_error", rules_of(s))
+        self.assertIn("access to this site has been limited", s["status"]["reason"])
+
+    def test_500_home_is_a_defect(self):
+        self.site.healthy()
+        self.site.routes["/"] = (500, {}, "fatal error")
+        _, s = run(self.site)
+        self.assertEqual(s["findings"][0]["rule"], "home_error")
+
     def test_429_backs_off_then_succeeds(self):
         self.site.healthy()
         calls = {"n": 0}
@@ -187,6 +201,12 @@ class Sitemaps(Base):
         f = next(f for f in s["findings"] if f["rule"] == "sitemap_not_found")
         self.assertIn("/sitemap_index.xml", f["title"])
         self.assertEqual(f["level"], "improvement")
+
+    def test_refused_sitemap_is_not_called_missing(self):
+        self.site.healthy()
+        self.site.routes["/sitemap.xml"] = (503, {}, "busy")
+        _, s = run(self.site)
+        self.assertNotIn("sitemap_not_found", rules_of(s))
 
     def test_sitemap_redirect_entries(self):
         self.site.healthy()

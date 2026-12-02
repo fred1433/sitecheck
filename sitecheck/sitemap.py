@@ -24,6 +24,7 @@ def read_all(site, robots_sitemaps: list[str], max_files: int = 60, max_depth: i
         for path in USUAL:
             url = site.origin + path
             r = site.get(url)
+            out.setdefault("tried", []).append({"url": url, "status": r.status if r is not None else None})
             if r is not None and r.ok and b"<loc" in r.body.lower():
                 starts = [url]
                 site.cache[url] = r

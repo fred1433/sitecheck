@@ -118,7 +118,8 @@ class SiteRun:
         res["home"] = {"chain": chain, "outcome": outcome,
                        "final": chain[-1]["url"] if chain else self.start,
                        "status": home.status if home else None,
-                       "error": home.error if home else (chain[-1]["error"] if chain else None)}
+                       "error": home.error if home else (chain[-1]["error"] if chain else None),
+                       "title": _title(home) if home is not None and not home.ok else None}
         if outcome == "ok" and home is not None and home.ok:
             self.completed.add("home")
             self._page_record(res.setdefault("pages", {}), res["home"]["final"], home, in_sitemap=False)

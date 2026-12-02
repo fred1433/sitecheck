@@ -46,6 +46,12 @@ def _f(site, rule, subject, severity, level, title, page, pages, evidence, journ
     }
 
 
+def _short(url: str, n: int = 60) -> str:
+    p = urllib.parse.urlsplit(url)
+    path = urllib.parse.unquote(p.path + (("?" + p.query) if p.query else ""))
+    return path if len(path) <= n else path[: n - 3] + "..."
+
+
 def _ev(kind, url, at, text):
     return {"kind": kind, "url": url, "at": at, "text": text}
 
@@ -66,7 +72,7 @@ def evaluate(site: dict, html: dict) -> list[dict]:
                       "Every visit", "Nobody reaches the site while the loop lasts.",
                       "Check the WordPress Address and Site Address settings, then the server or CDN redirect rules.",
                       "The home page answers 200 after at most one redirect.", admin_note=True, checks=["home"]))
-    elif home.get("status") is not None and (home["status"] >= 500 or home["status"] in (404, 410)):
+    elif home.get("status") is not None and ((home["status"] >= 500 and home["status"] != 503) or home["status"] in (404, 410)):
         out.append(_f(site, "home_error", "", 1, "defect", f"Home page returns HTTP {home['status']}",
                       home.get("final"), [home.get("final")], [_ev("header", home.get("final"), chain[-1]["at"], chain_txt)],
                       "Every visit", "Nobody reaches the site while it fails.",
@@ -166,7 +172,7 @@ def evaluate(site: dict, html: dict) -> list[dict]:
             if exc:
                 break
         out.append(_f(site, "broken_internal_link", target, 4, "defect",
-                      f"Link returns HTTP {code}", s0, srcs,
+                      f"Link to {_short(target)} returns HTTP {code}", s0, srcs,
                       [_ev("html", s0, pages[s0]["at"], exc),
                        _ev("header", target, st.get("at"), f"{st.get('method', 'GET')} {target}  ->  {code}")],
                       journey_for(target, journey_for(s0, "Navigation")),
@@ -185,7 +191,7 @@ def evaluate(site: dict, html: dict) -> list[dict]:
                "Set these pages to noindex and remove them from the sitemap.")
         titles = "; ".join(f"{pages[u].get('title')}" for u in trans[:3])
         out.append(_f(site, "transactional_indexable", "", 5, "defect",
-                      (f"{len(trans)} internal order pages are" if len(trans) > 1 else "1 internal order page is") + " in the sitemap and open to indexing",
+                      (f"{len(trans)} internal order or confirmation pages are" if len(trans) > 1 else "1 internal order or confirmation page is") + " in the sitemap and open to indexing",
                       u0, trans, [_ev("html", u0, pages[u0]["at"],
                                       f"robots: {'; '.join(pages[u0].get('meta_robots') or ['(no robots meta)'])} | titles: {titles}")],
                       "Search appearance", "Search engines are invited to list order-status pages next to product pages.",
@@ -207,7 +213,10 @@ def evaluate(site: dict, html: dict) -> list[dict]:
                       "(a published page behind a redirect keeps its sitemap entry).",
                       "Every sitemap URL answers 200.", admin_note=True, checks=["sitemap", "pages"]))
     sm = site.get("sitemap", {})
-    if not any(f.get("status") == 200 for f in sm.get("files", [])) and site.get("robots", {}).get("status") is not None:
+    answers = [f.get("status") for f in sm.get("files", [])] + [t.get("status") for t in sm.get("tried", [])]
+    really_absent = answers and all(a in (200, 404, 410) for a in answers)
+    if (really_absent and not any(f.get("status") == 200 for f in sm.get("files", []))
+            and site.get("robots", {}).get("status") is not None):
         where = ", ".join(sm.get("not_found_at", [])) or "robots.txt and usual paths"
         out.append(_f(site, "sitemap_not_found", "", 6, "improvement", f"No XML sitemap found at {where}",
                       site["start"], [], [_ev("text", None, site.get("started_at"), f"Not found at: {where}")],
@@ -263,6 +272,8 @@ def row_status(site: dict) -> dict:
     reached = home.get("outcome") == "ok" and home.get("status") is not None and 200 <= home["status"] < 300
     if not reached:
         why = home.get("error") or (f"HTTP {home.get('status')}" if home.get("status") else home.get("outcome"))
+        if home.get("title"):
+            why += f" with the page \u201c{home['title']}\u201d"
         if site.get("robots", {}).get("outcome", "").startswith("unreachable"):
             rob = site["robots"]
             why = (f"robots.txt answered {('HTTP ' + str(rob['status'])) if rob.get('status') else rob.get('error')}"
